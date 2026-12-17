@@ -59,28 +59,66 @@ def parse_telegram_link(link: str) -> Optional[Dict[str, Any]]:
     if match:
         return {
             "username": match.group(1),
-            "message_id": int(match.group(2))
+            "message_id": int(match.group(2)),
         }
 
     pattern_private = r"https?://t\.me/c/(\d+)/(\d+)"
     match = re.match(pattern_private, link.strip())
 
     if match:
+        # Telethon expects -100 prefix for private channel/supergroup IDs
         return {
-            "chat_id": int(match.group(1)),
-            "message_id": int(match.group(2))
+            "chat_id": int(f"-100{match.group(1)}"),
+            "message_id": int(match.group(2)),
         }
 
     return None
 
 
+async def send_view(
+    client: TelegramClient,
+    peer: Any,
+    message_id: int,
+) -> Dict[str, Any]:
+    try:
+        res = await client(functions.messages.GetMessagesViewsRequest(
+            peer=peer,
+            id=[message_id],
+            increment=True,
+        ))
+        views_count = res.views[0].views if getattr(res, "views", None) else None
+        return {"success": True, "views": views_count}
+
+    except FloodWaitError as e:
+        logger.warning(f"View flood wait {e.seconds}s")
+
+        if e.seconds <= 30:
+            await asyncio.sleep(e.seconds)
+            try:
+                res = await client(functions.messages.GetMessagesViewsRequest(
+                    peer=peer,
+                    id=[message_id],
+                    increment=True,
+                ))
+                views_count = res.views[0].views if getattr(res, "views", None) else None
+                return {"success": True, "views": views_count}
+            except Exception as retry_err:
+                logger.error(f"View retry failed: {type(retry_err).__name__}: {retry_err}")
+                return {"success": False, "views": None}
+
+        return {"success": False, "views": None}
+
+    except Exception as e:
+        logger.error(f"View failed: {type(e).__name__}: {e}")
+        return {"success": False, "views": None}
+
+
 async def send_reaction(
     client: TelegramClient,
-    peer: str,
+    peer: Any,
     message_id: int,
-    emoji: str
+    emoji: str,
 ) -> bool:
-
     try:
         await client(functions.messages.SendReactionRequest(
             peer=peer,
@@ -89,7 +127,6 @@ async def send_reaction(
             big=True,
             add_to_recent=True,
         ))
-
         return True
 
     except FloodWaitError as e:
@@ -97,7 +134,6 @@ async def send_reaction(
 
         if e.seconds <= 30:
             await asyncio.sleep(e.seconds)
-
             try:
                 await client(functions.messages.SendReactionRequest(
                     peer=peer,
@@ -106,9 +142,7 @@ async def send_reaction(
                     big=True,
                     add_to_recent=True,
                 ))
-
                 return True
-
             except Exception:
                 return False
 
@@ -119,21 +153,22 @@ async def send_reaction(
         return False
 
 
-async def react_to_message(
+async def process_message(
     link: str,
     emoji: Optional[str] = None,
-    max_accounts: Optional[int] = None
+    max_accounts: Optional[int] = None,
+    add_views: bool = True,
+    add_reactions: bool = True,
 ) -> Dict[str, Any]:
-
     parsed = parse_telegram_link(link)
 
     if not parsed:
         return {
             "status": "error",
-            "detail": "Invalid Telegram message link"
+            "detail": "Invalid Telegram message link",
         }
 
-    peer_str = parsed.get("username", parsed.get("chat_id"))
+    peer = parsed.get("username", parsed.get("chat_id"))
     message_id = parsed["message_id"]
 
     accounts = load_accounts()
@@ -141,18 +176,20 @@ async def react_to_message(
     if not accounts:
         return {
             "status": "error",
-            "detail": "No accounts in account.json"
+            "detail": "No accounts in account.json",
         }
 
     if max_accounts is not None:
         accounts = accounts[:max_accounts]
 
     results = []
-    success_count = 0
-    fail_count = 0
+    reaction_success = 0
+    reaction_failed = 0
+    view_success = 0
+    view_failed = 0
+    latest_views = None
 
     for idx, acc in enumerate(accounts):
-
         session_str = acc.get("session", "")
         api_id = acc.get("api_id")
         api_hash = acc.get("api_hash")
@@ -161,135 +198,153 @@ async def react_to_message(
             results.append({
                 "account_index": idx,
                 "status": "skipped",
-                "reason": "Missing fields"
+                "reason": "Missing fields",
             })
             continue
 
-        # 🔥 Random Positive Reaction
         selected_emoji = emoji if emoji else random.choice(POSITIVE_REACTIONS)
-
         string_session = sessions.StringSession(session_str)
-
-        client = TelegramClient(
-            string_session,
-            api_id,
-            api_hash
-        )
+        client = TelegramClient(string_session, api_id, api_hash)
 
         try:
             await client.start()
 
-            logger.info(
-                f"Account {idx}: connected with reaction {selected_emoji}"
-            )
+            entry: Dict[str, Any] = {"account_index": idx}
 
-            success = False
+            # 1) Increment View
+            if add_views:
+                view_res = {"success": False, "views": None}
 
-            for attempt in range(MAX_RETRIES):
+                for attempt in range(MAX_RETRIES):
+                    view_res = await send_view(client, peer, message_id)
+                    if view_res["success"]:
+                        break
+                    if attempt < MAX_RETRIES - 1:
+                        await asyncio.sleep((attempt + 1) * 2)
 
-                success = await send_reaction(
-                    client,
-                    peer_str,
-                    message_id,
-                    selected_emoji
-                )
+                if view_res["success"]:
+                    view_success += 1
+                    latest_views = view_res["views"]
+                    entry["view_status"] = "success"
+                    entry["views_seen"] = view_res["views"]
+                else:
+                    view_failed += 1
+                    entry["view_status"] = "failed"
+
+            # 2) Send Reaction
+            if add_reactions:
+                logger.info(f"Account {idx}: connected with reaction {selected_emoji}")
+                success = False
+
+                for attempt in range(MAX_RETRIES):
+                    success = await send_reaction(client, peer, message_id, selected_emoji)
+                    if success:
+                        break
+                    if attempt < MAX_RETRIES - 1:
+                        await asyncio.sleep((attempt + 1) * 2)
 
                 if success:
-                    break
+                    reaction_success += 1
+                    entry["reaction_status"] = "success"
+                    entry["reaction"] = selected_emoji
+                else:
+                    reaction_failed += 1
+                    entry["reaction_status"] = "failed"
+                    entry["reaction"] = selected_emoji
 
-                if attempt < MAX_RETRIES - 1:
-                    await asyncio.sleep((attempt + 1) * 2)
+            entry["status"] = "success" if (
+                (not add_views or entry.get("view_status") == "success")
+                and (not add_reactions or entry.get("reaction_status") == "success")
+            ) else "partial_or_failed"
 
-            if success:
-                success_count += 1
-
-                results.append({
-                    "account_index": idx,
-                    "status": "success",
-                    "reaction": selected_emoji
-                })
-
-            else:
-                fail_count += 1
-
-                results.append({
-                    "account_index": idx,
-                    "status": "failed",
-                    "reaction": selected_emoji
-                })
+            results.append(entry)
 
         except SessionPasswordNeededError:
-            fail_count += 1
-
+            if add_views:
+                view_failed += 1
+            if add_reactions:
+                reaction_failed += 1
             results.append({
                 "account_index": idx,
                 "status": "failed",
-                "reason": "2FA required"
+                "reason": "2FA required",
             })
 
         except AuthKeyUnregisteredError:
-            fail_count += 1
-
+            if add_views:
+                view_failed += 1
+            if add_reactions:
+                reaction_failed += 1
             results.append({
                 "account_index": idx,
                 "status": "failed",
-                "reason": "Session expired"
+                "reason": "Session expired",
             })
 
         except Exception as e:
-            fail_count += 1
-
+            if add_views:
+                view_failed += 1
+            if add_reactions:
+                reaction_failed += 1
             results.append({
                 "account_index": idx,
                 "status": "failed",
-                "reason": str(e)
+                "reason": str(e),
             })
 
         finally:
             await client.disconnect()
 
-    return {
+    response: Dict[str, Any] = {
         "status": "completed",
         "link": link,
-        "peer": str(peer_str),
+        "peer": str(peer),
         "message_id": message_id,
         "total_accounts": len(accounts),
-        "success": success_count,
-        "failed": fail_count,
         "results": results,
     }
+
+    if add_views:
+        response["views"] = {
+            "success": view_success,
+            "failed": view_failed,
+            "latest_count": latest_views,
+        }
+
+    if add_reactions:
+        response["reactions"] = {
+            "success": reaction_success,
+            "failed": reaction_failed,
+        }
+
+    return response
 
 
 # ─── FastAPI App ──────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
     if not os.path.exists(ACCOUNT_FILE):
         logger.warning(f"'{ACCOUNT_FILE}' not found")
-
     else:
-        logger.info(
-            f"API ready with {len(load_accounts())} accounts"
-        )
-
+        logger.info(f"API ready with {len(load_accounts())} accounts")
     yield
 
 
 app = FastAPI(
-    title="Telegram Reaction API",
-    version="1.0.0",
-    lifespan=lifespan
+    title="Telegram Reaction & Views API",
+    version="1.1.0",
+    lifespan=lifespan,
 )
 
 
 @app.get("/")
 async def root():
-
     return {
-        "message": "Telegram Reaction API running",
+        "message": "Telegram Reaction & Views API running",
         "accounts": len(load_accounts()),
-        "available_reactions": POSITIVE_REACTIONS
+        "available_reactions": POSITIVE_REACTIONS,
+        "endpoints": ["/get", "/views", "/accounts"],
     }
 
 
@@ -298,48 +353,55 @@ async def get_reaction(
     link: str = Query(...),
     emoji: Optional[str] = Query(None),
     max_accounts: Optional[int] = Query(None),
+    add_views: bool = Query(True),
 ):
-
-    if not link or not link.startswith("https://t.me/"):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid Telegram link"
-        )
+    if not link or not link.startswith(("https://t.me/", "http://t.me/")):
+        raise HTTPException(status_code=400, detail="Invalid Telegram link")
 
     try:
-        result = await react_to_message(
-            link,
-            emoji,
-            max_accounts
+        result = await process_message(
+            link=link,
+            emoji=emoji,
+            max_accounts=max_accounts,
+            add_views=add_views,
+            add_reactions=True,
         )
-
     except Exception as e:
         logger.exception("Unexpected error")
+        raise HTTPException(status_code=500, detail=str(e))
 
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
+    return JSONResponse(content=result)
+
+
+@app.get("/views")
+async def get_views(
+    link: str = Query(...),
+    max_accounts: Optional[int] = Query(None),
+):
+    if not link or not link.startswith(("https://t.me/", "http://t.me/")):
+        raise HTTPException(status_code=400, detail="Invalid Telegram link")
+
+    try:
+        result = await process_message(
+            link=link,
+            max_accounts=max_accounts,
+            add_views=True,
+            add_reactions=False,
         )
+    except Exception as e:
+        logger.exception("Unexpected error")
+        raise HTTPException(status_code=500, detail=str(e))
 
     return JSONResponse(content=result)
 
 
 @app.get("/accounts")
 async def list_accounts():
-
     accounts = load_accounts()
-
-    return {
-        "total": len(accounts)
-    }
+    return {"total": len(accounts)}
 
 
 if __name__ == "__main__":
-
     import uvicorn
 
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=8000
-    )
+    uvicorn.run("main:app", host="0.0.0.0", port=8000)
